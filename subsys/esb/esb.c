@@ -1553,7 +1553,7 @@ static void on_radio_disabled_rx_dpl(bool retransmit_payload,
 	uint32_t pipe = nrf_radio_rxmatch_get(NRF_RADIO);
 
 	if(ack_handler != 0) {
-		ack_handler(&rx_pdu->data, rx_pdu->type.dpl_pdu.length, pipe, &ack_payload, &has_ack_payload);
+		ack_handler(rx_pdu->data, rx_pdu->type.dpl_pdu.length, pipe, &ack_payload, &has_ack_payload);
 		if(has_ack_payload) {
 			current_payload = &ack_payload;
 			pipe_info->ack_payload = true;
