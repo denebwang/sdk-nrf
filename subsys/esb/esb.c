@@ -36,6 +36,16 @@ LOG_MODULE_REGISTER(esb, CONFIG_ESB_LOG_LEVEL);
 
 /* 2 Mb RX wait for acknowledgment time-out value.
  * Smallest reliable value: 160.
+ *
+ * pixel_slime 实验记录（2026-12-05，issue #3）：曾试 160 → 300（CC0=313µs），
+ * **实测无效且更差**——8 台 60s 精确 ACK 失败率 9.7% → 13.8%（相对 +42%），
+ * acked_success/60s 1025 → 875；TDMA miss 仍 0、对时未受扰（无附带损伤）。
+ * 原因推断：① CC0 定时器在 radio 进入 RX（ramp 124µs）后才起算，实际窗口已约
+ * 297µs，加到 437µs 收益有限；② 多出的 140µs/ACKed 包 RX 暴露会伸进邻槽
+ * （TX 起点最晚 +300µs 时 RX 延到 +757µs），增加误收邻槽流量/ACK-for-neighbor
+ * 的机会，并使每 ACKed 包 radio 占用 317→457µs，挤压 600µs 槽内容量。
+ * → 失败主因不是「ACK 迟到」，而是「ACK 从未发出/空中丢失」，加宽接收窗治不了。
+ * 已回退为 160。**勿再尝试加宽 ACK 接收窗。**
  */
 #define RX_ACK_TIMEOUT_US_2MBPS 160
 /* 1 Mb RX wait for acknowledgment time-out value. */
@@ -294,6 +304,18 @@ static volatile uint32_t interrupt_flags;
 static volatile uint32_t retransmits_remaining;
 static volatile uint32_t last_tx_attempts;
 static volatile uint32_t wait_for_ack_timeout_us;
+
+/* pixel_slime（issue #3 定位）：PRX 收包路径诊断计数（只读；射频 ISR 单写者，
+ * 用 atomic 自增防读取竞态）。启动清零、跨 reinit 累计；不参与任何控制流，
+ * 仅供 esb_get_rx_stats() 读取。 */
+static atomic_t rx_stat_ok = ATOMIC_INIT(0);
+static atomic_t rx_stat_crc_err = ATOMIC_INIT(0);
+static atomic_t rx_stat_fifo_drop = ATOMIC_INIT(0);
+/* pixel_slime（task-52）：把 never-arrived 拆成"地址未命中"与"地址命中后丢弃"。
+ * rx_addr_hit 在 PRX 收包完成处理时读取并清除 RADIO ADDRESS 事件（锁存事件，
+ * 每帧最多计 1 次）；rx_end_events 为进入 on_radio_disabled_rx() 的次数。 */
+static atomic_t rx_stat_addr_hit = ATOMIC_INIT(0);
+static atomic_t rx_stat_end_events = ATOMIC_INIT(0);
 
 static uint32_t radio_shorts_common = RADIO_SHORTS_COMMON;
 static const bool fast_switching = IS_ENABLED(CONFIG_ESB_FAST_SWITCHING);
@@ -1610,15 +1632,34 @@ static void on_radio_disabled_rx(void)
 	struct esb_radio_pdu *rx_pdu = (struct esb_radio_pdu *)rx_payload_buffer;
 	struct esb_radio_pdu *tx_pdu = (struct esb_radio_pdu *)tx_payload_buffer;
 
+	/* pixel_slime（task-52）：每帧收包流程完成 1 次（进入本 handler 即计数）。 */
+	atomic_inc(&rx_stat_end_events);
+
+	/* pixel_slime：ADDRESS 事件是锁存型；SDK 只在 esb_start_rx()/PTX 起始处清，
+	 * 连续 PRX 收包期间不会清。这里读到即说明本帧前导+地址匹配成功，随即清除，
+	 * 使下一帧重新锁存。清除不影响 SDK 逻辑（ADDRESS 只驱动 RSSISTART short，
+	 * 触发已在事件置位时完成；SDK 也不读该事件）。 */
+	if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS)) {
+		nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS);
+		atomic_inc(&rx_stat_addr_hit);
+	}
+
 	if (!nrf_radio_crc_status_check(NRF_RADIO)) {
+		/* pixel_slime：收到但 CRC 错误（地址已匹配才走到这里）→ 只计数 */
+		atomic_inc(&rx_stat_crc_err);
 		clear_events_restart_rx();
 		return;
 	}
 
 	if (rx_fifo.count >= CONFIG_ESB_RX_FIFO_SIZE) {
+		/* pixel_slime：RX FIFO 满，在 ACK 决策之前丢弃 → 只计数 */
+		atomic_inc(&rx_stat_fifo_drop);
 		clear_events_restart_rx();
 		return;
 	}
+
+	/* pixel_slime：CRC 正确且未被 FIFO 满丢弃（含重复重传包）→ 只计数 */
+	atomic_inc(&rx_stat_ok);
 
 	pipe_info = &rx_pipe_info[nrf_radio_rxmatch_get(NRF_RADIO)];
 
@@ -2206,6 +2247,59 @@ int esb_start_tx(void)
 	return 0;
 }
 
+int esb_recover_wedged_radio(void)
+{
+	/* pixel_slime：轻量恢复（issue #3），仅处理 PTX 的"发射后等 ACK"阶段。
+	 * 正常退出等 ACK 依赖 wait-for-ack PPI（ESB 定时器 CC0 比较 → RADIO.DISABLE）；
+	 * 若该 PPI 链路失效，radio 会永久停在 RX、esb_state 停在 ESB_STATE_PTX_RX_ACK。
+	 * 这里手动接管：清等待 PPI/定时器 → 强制 DISABLE → 让 DISABLED 中断走正常的
+	 * on_radio_disabled_tx_wait_for_ack 失败分支（retransmit_count=0 → TX_FAILED → IDLE）。
+	 * 不 flush FIFO、不 reinit、不重注册：FIFO 内容与状态机保持自洽，失败包由应用层重试。 */
+	if (!esb_initialized || (esb_state != ESB_STATE_PTX_RX_ACK)) {
+		return -EINVAL;
+	}
+
+	/* 1) 清 wait-for-ACK 与硬件重传 PPI。必须清：残留的 CC0 比较会在后续 TX 期间
+	 *    通过 PPI 误触发 RADIO.DISABLE，打断正常发射——这是本方案的最大风险点。 */
+	esb_ppi_for_wait_for_ack_clear();
+	esb_ppi_for_retransmission_clear();
+
+	/* 2) 停/清 ESB 系统定时器并清 compare 事件，避免遗留事件推进/打断状态机。 */
+	nrf_timer_task_trigger(esb_timer.p_reg, NRF_TIMER_TASK_STOP);
+	nrf_timer_task_trigger(esb_timer.p_reg, NRF_TIMER_TASK_CLEAR);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE0);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE1);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE3);
+
+	/* 3) 去掉可能残留在 DISABLED 事件上的短接，确保强制 DISABLE 后 radio 停在
+	 *    Disabled（正常等 ACK 期间的 shorts 与 radio_shorts_common 一致，此步为防御）。 */
+	nrf_radio_shorts_set(NRF_RADIO, radio_shorts_common);
+
+	/* 4) 强制 DISABLE：DISABLED 中断会在 ISR 中调用 on_radio_disabled_tx_wait_for_ack，
+	 *    由其清 FEM LNA/禁用 FEM、按重传计数走 TX_FAILED 分支并把 esb_state 置 IDLE。 */
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_DISABLED_MASK);
+	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+
+	/* 5) 有界等待（≤200µs）。必须在中断可抢占的线程上下文调用（不可在 ISR 或持
+	 *    irq_lock 时调用），DISABLED ISR 才能执行并推进状态机。 */
+	for (size_t i = 0; i < 200; i++) {
+		if ((esb_state == ESB_STATE_IDLE) &&
+		    (nrf_radio_state_get(NRF_RADIO) == NRF_RADIO_STATE_DISABLED)) {
+			return 0;
+		}
+		k_busy_wait(1);
+	}
+
+	/* 超时：若状态机已回 IDLE（radio 可能已被新的 TX 立即占用），仍视为恢复成功；
+	 * 否则交回调用方升级到 reinit 兜底。 */
+	if (esb_state == ESB_STATE_IDLE) {
+		return 0;
+	}
+
+	return -ETIMEDOUT;
+}
+
 int esb_start_rx(void)
 {
 	if (esb_state != ESB_STATE_IDLE) {
@@ -2480,6 +2574,26 @@ int esb_get_rf_channel(uint32_t *channel)
 	}
 
 	*channel = esb_addr.rf_channel;
+
+	return 0;
+}
+
+int esb_get_rx_stats(struct esb_rx_stats *out)
+{
+	if (out == NULL) {
+		return -EINVAL;
+	}
+
+	/* irq_lock 内快照，保证三项计数来自同一时刻（计数器在射频 ISR 内 atomic 自增）。 */
+	unsigned int key = irq_lock();
+
+	out->rx_ok = (uint32_t)atomic_get(&rx_stat_ok);
+	out->rx_crc_err = (uint32_t)atomic_get(&rx_stat_crc_err);
+	out->rx_fifo_drop = (uint32_t)atomic_get(&rx_stat_fifo_drop);
+	out->rx_addr_hit = (uint32_t)atomic_get(&rx_stat_addr_hit);
+	out->rx_end_events = (uint32_t)atomic_get(&rx_stat_end_events);
+
+	irq_unlock(key);
 
 	return 0;
 }

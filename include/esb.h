@@ -424,6 +424,28 @@ int esb_read_rx_payload(struct esb_payload *payload);
  */
 int esb_start_tx(void);
 
+/** @brief Lightweight recovery of a radio wedged while waiting for ACK.
+ *
+ *  Only valid when the PTX is stuck in the wait-for-ACK phase (internal state
+ *  ESB_STATE_PTX_RX_ACK), for example when the wait-for-ACK PPI chain fails and
+ *  the radio stays in RX forever. The function clears the ACK-wait and
+ *  retransmission PPI connections, stops the ESB timer, forces
+ *  NRF_RADIO_TASK_DISABLE, and lets the DISABLED interrupt advance the internal
+ *  state machine (retransmit_count=0 -> TX_FAILED -> IDLE). It does not flush
+ *  the TX FIFO, reinitialize the module, or re-register the link, so queued
+ *  payloads stay coherent and can be retried by the application.
+ *
+ *  @note Must not be called from an ISR (the DISABLED interrupt must be able to
+ *        run while the function waits).
+ *
+ * @retval 0 The radio was recovered (disabled and the module is idle).
+ * @retval -EINVAL The module is not initialized or is not in the PTX
+ *                 wait-for-ACK phase; use a full reinitialization instead.
+ * @retval -ETIMEDOUT The radio did not reach the disabled/idle state in time;
+ *                    use a full reinitialization instead.
+ */
+int esb_recover_wedged_radio(void);
+
 /** @brief Start receiving data.
  *
  * @retval 0 If successful.
@@ -555,6 +577,42 @@ int esb_set_rf_channel(uint32_t channel);
  *           Otherwise, a (negative) error code is returned.
  */
 int esb_get_rf_channel(uint32_t *channel);
+
+/** @brief RX-side diagnostic counters (pixel_slime, issue #3). */
+struct esb_rx_stats {
+	/** CRC OK and not dropped by the RX FIFO full check (packet enters
+	 *  ACK decision / processing). Includes duplicate retransmissions. */
+	uint32_t rx_ok;
+	/** Packet addressed to this PRX but with a CRC error. */
+	uint32_t rx_crc_err;
+	/** Packet with CRC OK but dropped because the RX FIFO was full. */
+	uint32_t rx_fifo_drop;
+	/** Times the radio ADDRESS event was observed at RX-completion handling
+	 *  (preamble + address matched). The event is cleared when counted, so
+	 *  each received frame contributes at most once. */
+	uint32_t rx_addr_hit;
+	/** Times the PRX RX-completion handler (on_radio_disabled_rx) was
+	 *  entered; i.e. frames whose reception finished (END -> DISABLED). */
+	uint32_t rx_end_events;
+};
+
+/** @brief Read RX-side diagnostic counters.
+ *
+ *  The counters are monotonic, cleared on boot, and accumulate across ESB
+ *  reinitializations. They are only updated on the PRX receive path; the
+ *  PTX side is not affected. Reading the counters does not change behavior.
+ *
+ *  @note Frames that never match an RX address (preamble/address mismatch,
+ *        collision before the address, PRX not listening) do not reach this
+ *        path and are not counted; they appear as the difference between the
+ *        peer's TX attempts and rx_addr_hit.
+ *
+ *  @param[out] out Counter snapshot.
+ *
+ * @retval 0 If successful.
+ * @retval -EINVAL If @p out is NULL.
+ */
+int esb_get_rx_stats(struct esb_rx_stats *out);
 
 /** @brief Set the radio output power.
  *
