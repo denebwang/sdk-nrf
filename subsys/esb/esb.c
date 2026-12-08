@@ -2112,6 +2112,82 @@ bool esb_is_idle(void)
 	return (esb_state == ESB_STATE_IDLE);
 }
 
+/* pixel_slime（issue #4）：内部状态机只读访问器，供应用层 wedge 现场诊断使用
+ * （应用层原来的 "esb_state" 是它自己的链路状态，不是 SDK 协议状态机，曾导致误判）。 */
+int esb_get_state(void)
+{
+	if (!esb_initialized) {
+		return -1;
+	}
+
+	return (int)esb_state;
+}
+
+const char *esb_get_state_name(void)
+{
+	if (!esb_initialized) {
+		return "uninitialized";
+	}
+
+	switch (esb_state) {
+	case ESB_STATE_IDLE:
+		return "IDLE";
+	case ESB_STATE_PTX_TX:
+		return "PTX_TX";
+	case ESB_STATE_PTX_TX_ACK:
+		return "PTX_TX_ACK";
+	case ESB_STATE_PTX_RX_ACK:
+		return "PTX_RX_ACK";
+	case ESB_STATE_PRX:
+		return "PRX";
+	case ESB_STATE_PRX_SEND_ACK:
+		return "PRX_SEND_ACK";
+	case ESB_STATE_PTX_TXIDLE:
+		return "PTX_TXIDLE";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+/* pixel_slime（issue #4）：ESB 系统定时器原始诊断（nRF54L15 TIMER 无 RUN/STATUS 寄存器，
+ * 定时器运行状态用 INTEN/SHORTS/CC 与 COMPARE0 挂起事件间接判断）。
+ * 注意：旧款 TIMER（如 nRF52 系列）没有 INTEN 寄存器，只有 INTENSET/INTENCLR，故 INTEN
+ * 值由 nrf_timer_int_enable_check() 逐位组合（位定义与 INTEN 一致），保证跨系列可编译。 */
+void esb_get_timer_diag(uint32_t *inten, uint32_t *shorts, uint32_t *cc0, uint32_t *cc1,
+			bool *compare0_pending)
+{
+	if (inten != NULL) {
+		uint32_t inten_val = 0U;
+
+		if (nrf_timer_int_enable_check(esb_timer.p_reg,
+					       NRF_TIMER_INT_COMPARE0_MASK) != 0U) {
+			inten_val |= NRF_TIMER_INT_COMPARE0_MASK;
+		}
+		if (nrf_timer_int_enable_check(esb_timer.p_reg,
+					       NRF_TIMER_INT_COMPARE1_MASK) != 0U) {
+			inten_val |= NRF_TIMER_INT_COMPARE1_MASK;
+		}
+		if (nrf_timer_int_enable_check(esb_timer.p_reg,
+					       NRF_TIMER_INT_COMPARE3_MASK) != 0U) {
+			inten_val |= NRF_TIMER_INT_COMPARE3_MASK;
+		}
+		*inten = inten_val;
+	}
+	if (shorts != NULL) {
+		*shorts = esb_timer.p_reg->SHORTS;
+	}
+	if (cc0 != NULL) {
+		*cc0 = esb_timer.p_reg->CC[NRF_TIMER_CC_CHANNEL0];
+	}
+	if (cc1 != NULL) {
+		*cc1 = esb_timer.p_reg->CC[NRF_TIMER_CC_CHANNEL1];
+	}
+	if (compare0_pending != NULL) {
+		*compare0_pending =
+			nrf_timer_event_check(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE0);
+	}
+}
+
 static struct payload_wrap *find_free_payload_cont(void)
 {
 	for (int i = 0; i < CONFIG_ESB_TX_FIFO_SIZE; i++) {
@@ -2247,15 +2323,110 @@ int esb_start_tx(void)
 	return 0;
 }
 
+/* pixel_slime（issue #4）：PTX 发射中途卡死的轻量恢复（由 esb_recover_wedged_radio 调用）。
+ *
+ * 现场：radio 停在 TxRu/Tx、SDK 状态非 IDLE、TX 队列满；原实现只处理
+ * ESB_STATE_PTX_RX_ACK，因此 100% 返回 -EINVAL。
+ *
+ * 设计取舍：不交给当前状态的 on_radio_disabled 处理强制 DISABLE 事件——
+ *   - PTX_TX(noack) 的 handler 会把可能未发出的包当 TX_SUCCESS 弹出（假成功）；
+ *   - PTX_TX_ACK 的 handler 会转入 RX-ACK 等待，但 radio 已不会再被 RXEN，状态机
+ *     会永久停在 PTX_RX_ACK（轻量恢复反而失败）；
+ *   - END(CRC) 事件可能并发置位，handler 可能把半包/陈旧 CRC 判成 ACK 成功。
+ * 因此在屏蔽 radio 中断后完成全部清理，确定性地把模块置回 IDLE 并置 INT_TX_FAILED
+ * 事件（FIFO front 保留，应用层按 TX_FAILED 重试失败包）。这与标准"ACK 重试耗尽"
+ * 失败路径的最终状态一致（INT_TX_FAILED + IDLE + FIFO 不变），不 flush、不 reinit。 */
+static int esb_recover_tx_wedge(void)
+{
+	/* 1) 屏蔽 radio ISR：清理/强制 DISABLE 期间不允许 DISABLED/END 被并发消费。 */
+	irq_disable(ESB_RADIO_IRQ_NUMBER);
+	nrf_radio_int_disable(NRF_RADIO, 0xFFFFFFFF);
+
+	/* 2) 清所有可能残留的 PPI/DPPI：wait-for-ACK（CC0→DISABLE）、硬件重传
+	 *    （CC1→TXEN）、tx/rx 启动链（EGU→TXEN/RXEN + 定时器启动）。不清会让残留
+	 *    通道在恢复后的正常发射期间误触发 DISABLE/TXEN（本方案最大风险点）。 */
+	esb_ppi_for_wait_for_ack_clear();
+	esb_ppi_for_retransmission_clear();
+	esb_ppi_for_txrx_clear(false, true);
+
+	/* 3) 停/清 ESB 系统定时器与 compare 事件（CC0/CC1/CC3） */
+	nrf_timer_task_trigger(esb_timer.p_reg, NRF_TIMER_TASK_STOP);
+	nrf_timer_task_trigger(esb_timer.p_reg, NRF_TIMER_TASK_CLEAR);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE0);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE1);
+	nrf_timer_event_clear(esb_timer.p_reg, NRF_TIMER_EVENT_COMPARE3);
+
+	/* 4) 去掉残留 short，清 DISABLED/END 事件（本次恢复以轮询 DISABLED 为准） */
+	nrf_radio_shorts_set(NRF_RADIO, radio_shorts_common);
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+	nrf_radio_event_clear(NRF_RADIO, ESB_RADIO_EVENT_END);
+
+	/* 5) 强制 DISABLE，有界轮询（≤200µs） */
+	nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+
+	bool disabled = false;
+
+	for (size_t i = 0; i < 200; i++) {
+		if (nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_DISABLED)) {
+			disabled = true;
+			break;
+		}
+		k_busy_wait(1);
+	}
+	nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+
+	if (!disabled) {
+		/* 失败交给调用方 reinit 兜底；恢复 DISABLED 中断使能，保持 SDK 正常约定。 */
+		nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_DISABLED_MASK);
+		irq_enable(ESB_RADIO_IRQ_NUMBER);
+		return -ETIMEDOUT;
+	}
+
+	/* 6) 清 FEM/PA、停定时器，确定性回 IDLE 并发 TX_FAILED（FIFO front 保留）。
+	 *    irq_lock 保护 interrupt_flags（事件 ISR 会 get_and_clear_irqs()）。 */
+	esb_fem_pa_reset();
+	mpsl_fem_lna_configuration_clear();
+	mpsl_fem_disable();
+	errata216_off();
+	on_radio_disabled = NULL;
+	retransmits_remaining = 0;
+	last_tx_attempts = esb_cfg.retransmit_count + 1;
+	esb_state = ESB_STATE_IDLE;
+
+	const unsigned int flags_key = irq_lock();
+
+	interrupt_flags |= INT_TX_FAILED_MSK;
+	set_evt_interrupt();
+	irq_unlock(flags_key);
+
+	/* radio 已 Disabled；恢复 DISABLED 中断/NVIC 使能，回到 SDK 正常空转约定
+	 *（下一次 start_tx_transaction 也会重新使能，属双保险）。 */
+	nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_DISABLED_MASK);
+	irq_enable(ESB_RADIO_IRQ_NUMBER);
+	return 0;
+}
+
 int esb_recover_wedged_radio(void)
 {
-	/* pixel_slime：轻量恢复（issue #3），仅处理 PTX 的"发射后等 ACK"阶段。
-	 * 正常退出等 ACK 依赖 wait-for-ack PPI（ESB 定时器 CC0 比较 → RADIO.DISABLE）；
-	 * 若该 PPI 链路失效，radio 会永久停在 RX、esb_state 停在 ESB_STATE_PTX_RX_ACK。
-	 * 这里手动接管：清等待 PPI/定时器 → 强制 DISABLE → 让 DISABLED 中断走正常的
-	 * on_radio_disabled_tx_wait_for_ack 失败分支（retransmit_count=0 → TX_FAILED → IDLE）。
-	 * 不 flush FIFO、不 reinit、不重注册：FIFO 内容与状态机保持自洽，失败包由应用层重试。 */
-	if (!esb_initialized || (esb_state != ESB_STATE_PTX_RX_ACK)) {
+	/* pixel_slime：轻量恢复（issue #3 / #4）。
+	 * - PTX_RX_ACK（原有路径，逐字节不变）：等待 ACK 的 PPI 失效时 radio 永久停在 RX；
+	 *   清等待 PPI/定时器 → 强制 DISABLE → 让 DISABLED 中断走正常的
+	 *   on_radio_disabled_tx_wait_for_ack 失败分支（retransmit_count=0 → TX_FAILED → IDLE）。
+	 * - PTX_TX / PTX_TX_ACK / PTX_TXIDLE（issue #4 新增）：发射中途卡死，走
+	 *   esb_recover_tx_wedge() 的确定性清理（见该函数注释）。
+	 * - PRX / PRX_SEND_ACK（dongle 为接收端）：一律不碰 radio/PPI，返回 -EINVAL。
+	 * 全程不 flush FIFO、不 reinit、不重注册；失败包由应用层按 TX_FAILED 重试。 */
+	if (!esb_initialized || (esb_state == ESB_STATE_IDLE)) {
+		return -EINVAL;
+	}
+
+	if (esb_state != ESB_STATE_PTX_RX_ACK) {
+		if ((esb_state == ESB_STATE_PTX_TX) || (esb_state == ESB_STATE_PTX_TX_ACK) ||
+		    (esb_state == ESB_STATE_PTX_TXIDLE)) {
+			return esb_recover_tx_wedge();
+		}
+
+		/* PRX / PRX_SEND_ACK 或未知状态：接收端安全，不做任何 radio 操作。 */
 		return -EINVAL;
 	}
 

@@ -424,27 +424,59 @@ int esb_read_rx_payload(struct esb_payload *payload);
  */
 int esb_start_tx(void);
 
-/** @brief Lightweight recovery of a radio wedged while waiting for ACK.
+/** @brief Lightweight recovery of a wedged radio (PTX).
  *
- *  Only valid when the PTX is stuck in the wait-for-ACK phase (internal state
- *  ESB_STATE_PTX_RX_ACK), for example when the wait-for-ACK PPI chain fails and
- *  the radio stays in RX forever. The function clears the ACK-wait and
- *  retransmission PPI connections, stops the ESB timer, forces
- *  NRF_RADIO_TASK_DISABLE, and lets the DISABLED interrupt advance the internal
- *  state machine (retransmit_count=0 -> TX_FAILED -> IDLE). It does not flush
- *  the TX FIFO, reinitialize the module, or re-register the link, so queued
- *  payloads stay coherent and can be retried by the application.
+ *  Handles the PTX wait-for-ACK phase (internal state ESB_STATE_PTX_RX_ACK)
+ *  and the PTX mid-transmission phases (ESB_STATE_PTX_TX,
+ *  ESB_STATE_PTX_TX_ACK, ESB_STATE_PTX_TXIDLE). It clears the ACK-wait,
+ *  retransmission and tx-start PPI connections, stops the ESB timer, forces
+ *  NRF_RADIO_TASK_DISABLE and returns the module to IDLE. A pending payload is
+ *  reported as an ESB_EVENT_TX_FAILED event (not silently dropped), so the
+ *  application can retry it. It does not flush the TX FIFO, reinitialize the
+ *  module, or re-register the link.
  *
- *  @note Must not be called from an ISR (the DISABLED interrupt must be able to
- *        run while the function waits).
+ *  PRX states (ESB_STATE_PRX / ESB_STATE_PRX_SEND_ACK) are never touched and
+ *  return -EINVAL, so receiver-side (dongle) builds cannot abort their radio
+ *  through this function.
+ *
+ *  @note Must not be called from an ISR.
  *
  * @retval 0 The radio was recovered (disabled and the module is idle).
- * @retval -EINVAL The module is not initialized or is not in the PTX
- *                 wait-for-ACK phase; use a full reinitialization instead.
+ * @retval -EINVAL The module is not initialized, is idle, or is in a PRX state;
+ *                 use a full reinitialization instead.
  * @retval -ETIMEDOUT The radio did not reach the disabled/idle state in time;
  *                    use a full reinitialization instead.
  */
 int esb_recover_wedged_radio(void);
+
+/** @brief Get the internal ESB protocol state (read-only diagnostic).
+ *
+ *  This is the internal SDK state machine, not the application's link state.
+ *
+ *  @return Internal state enum value, or -1 if the module is not initialized.
+ */
+int esb_get_state(void);
+
+/** @brief Get the name of the internal ESB protocol state (read-only).
+ *
+ *  @return Static string: "IDLE", "PTX_TX", "PTX_TX_ACK", "PTX_RX_ACK",
+ *          "PRX", "PRX_SEND_ACK", "PTX_TXIDLE", "UNKNOWN" or "uninitialized".
+ */
+const char *esb_get_state_name(void);
+
+/** @brief Get raw ESB system-timer diagnostics (read-only, for wedge analysis).
+ *
+ *  The nRF54L15 TIMER peripheral has no RUN/STATUS register; the timer activity
+ *  is inferred from INTEN/SHORTS/CC and the pending COMPARE0 event.
+ *
+ *  @param[out] inten            Raw TIMER INTEN register.
+ *  @param[out] shorts           Raw TIMER SHORTS register.
+ *  @param[out] cc0              Raw TIMER CC[0] compare value.
+ *  @param[out] cc1              Raw TIMER CC[1] compare value.
+ *  @param[out] compare0_pending True if the TIMER COMPARE0 event is pending.
+ */
+void esb_get_timer_diag(uint32_t *inten, uint32_t *shorts, uint32_t *cc0, uint32_t *cc1,
+			bool *compare0_pending);
 
 /** @brief Start receiving data.
  *
