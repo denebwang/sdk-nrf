@@ -69,6 +69,12 @@ LOG_MODULE_REGISTER(esb, CONFIG_ESB_LOG_LEVEL);
 /* Radio Rx ramp-up time in microseconds. */
 #define RX_RAMP_UP_TIME_US 124
 
+/* Radio Rx fast ramp-up time in microseconds（pixel_slime task-69：与
+ * nrf/lib/fem_al/radio_def.h 中 RX_2M_FAST/RX_1M_FAST=40µs 及 esb.h 中
+ * “RXEN 130→40µs”一致；FEM 事件 end 必须跟随真实 radio ramp，否则 LNA/PA
+ * 会晚于 radio 就绪） */
+#define RX_FAST_RAMP_UP_TIME_US 40
+
 /* Interrupt flags */
 /* Interrupt mask value for TX success. */
 #define INT_TX_SUCCESS_MSK BIT(0)
@@ -320,7 +326,7 @@ static atomic_t rx_stat_end_events = ATOMIC_INIT(0);
 static uint32_t radio_shorts_common = RADIO_SHORTS_COMMON;
 static const bool fast_switching = IS_ENABLED(CONFIG_ESB_FAST_SWITCHING);
 
-static const mpsl_fem_event_t rx_event = {
+static mpsl_fem_event_t rx_event = {
 	.type = MPSL_FEM_EVENT_TYPE_TIMER,
 	.event.timer = {
 		.p_timer_instance = ESB_NRF_TIMER_INSTANCE,
@@ -331,7 +337,7 @@ static const mpsl_fem_event_t rx_event = {
 	},
 };
 
-static const mpsl_fem_event_t tx_event = {
+static mpsl_fem_event_t tx_event = {
 	.type = MPSL_FEM_EVENT_TYPE_TIMER,
 	.event.timer = {
 		.p_timer_instance = ESB_NRF_TIMER_INSTANCE,
@@ -353,6 +359,32 @@ static mpsl_fem_event_t tx_time_shifted = {
 static mpsl_fem_event_t disable_event = {
 	.type = MPSL_FEM_EVENT_TYPE_GENERIC,
 };
+
+/* pixel_slime（task-69）：让 FEM 时序事件跟随 esb_cfg.use_fast_ramp_up。
+ *
+ * 原实现中 rx_event/tx_event 的 counter_period.end 被硬编码为 normal ramp
+ * （RX=124µs / TX=129µs）；只把 use_fast_ramp_up 打开（radio MODECNF0.RU=Fast，
+ * 真实 ramp≈40µs）而 FEM 事件仍按 124/129µs 调度，会导致 LNA/PA 晚于 radio
+ * 就绪，接收窗口前段丢失数据。
+ *
+ * fast 时 radio 实际 ramp≈40µs（esb.h 与 nrf/lib/fem_al/radio_def.h 均给出
+ * TXEN/RXEN 130→40µs；1M TX fast 为 41µs，与 40 差 1µs，远小于 AT2401C 的
+ * 3µs settle 余量），故 FEM 事件 end 取 RX/TX_FAST_RAMP_UP_TIME_US；
+ * normal 时保持原值，行为与旧固件一致。
+ */
+static void esb_fem_ramp_events_update(void)
+{
+	uint16_t rx_ramp = RX_RAMP_UP_TIME_US;
+	uint16_t tx_ramp = TX_RAMP_UP_TIME_US;
+
+	if (esb_cfg.use_fast_ramp_up) {
+		rx_ramp = RX_FAST_RAMP_UP_TIME_US;
+		tx_ramp = TX_FAST_RAMP_UP_TIME_US;
+	}
+
+	rx_event.event.timer.counter_period.end = rx_ramp;
+	tx_event.event.timer.counter_period.end = tx_ramp;
+}
 
 /* These function pointers are changed dynamically, depending on protocol
  * configuration and state. Note that they will be 0 initialized.
@@ -596,7 +628,8 @@ void esb_fem_for_tx_retry(void)
 	 * Calculate the ramp-up time for external front-end module.
 	 */
 	tx_time_shifted.event.timer.counter_period.end =
-		nrf_timer_cc_get(esb_timer.p_reg, NRF_TIMER_CC_CHANNEL1) + TX_RAMP_UP_TIME_US;
+		nrf_timer_cc_get(esb_timer.p_reg, NRF_TIMER_CC_CHANNEL1) +
+		(esb_cfg.use_fast_ramp_up ? TX_FAST_RAMP_UP_TIME_US : TX_RAMP_UP_TIME_US);
 
 	/* This starts the ESB TIMER on the radio disabled event. This connection is needed even
 	 * when front-end module is not used.
@@ -1943,6 +1976,10 @@ int esb_init(const struct esb_config *config)
 	disable_event.event.generic.event = esb_ppi_radio_disabled_get();
 
 	nrf_radio_fast_ramp_up_enable_set(NRF_RADIO, esb_cfg.use_fast_ramp_up);
+
+	/* pixel_slime（task-69）：FEM 时序事件必须与上面设置的硬件 ramp 模式一致
+	 * （fast RU=1 时 radio 真实 ramp≈40µs），否则 LNA/PA 会晚于 radio 就绪。 */
+	esb_fem_ramp_events_update();
 
 #if defined(CONFIG_ESB_FAST_CHANNEL_SWITCHING)
 		nrf_radio_int_enable(NRF_RADIO, NRF_RADIO_INT_RXREADY_MASK);

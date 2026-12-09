@@ -356,6 +356,12 @@ struct esb_config {
 				 *  implemented. If ESB connection is achieved only
 				 *  between nRF52 and/or nRF53 Series devices, this delay can
 				 *  be reduced to 40 µs.
+				 *
+				 *  @note pixel_slime（task-69）：FEM 时序事件
+				 *  （mpsl_fem_pa/lna_configuration_set 的
+				 *  rx_event/tx_event counter_period.end）会随本字段
+				 *  自动取 124/129 µs（normal）或 40 µs（fast），
+				 *  保证 LNA/PA 不晚于 radio 就绪。
 				 */
 	esb_ack_handler ack_handler;	/**< ACK handler. */
 };
